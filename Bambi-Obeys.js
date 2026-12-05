@@ -7,7 +7,7 @@
 
     // CONFIG
 
-    const BAMBI_VERSION = '1.7.0';
+    const BAMBI_VERSION = '1.7.1';
     const PRODUCT_NAME = 'Bambi Obeys';
 
     const BASE_URL =
@@ -166,6 +166,7 @@
         autoWakeMinutes: 30,
         autoWakeEnabled: true,
         enabledTriggers: {},
+        textTriggers: {},
 
         // Audio
         maxSimultaneous: 5,
@@ -210,6 +211,7 @@
     let whitelistInput = null;
     let whitelistLabelElement = null;
     let customLimitsContainer = null;
+    let textTriggerControlsContainer = null;
     let customShareComboSelect = null;
     let customShareTargetSelect = null;
     let customShareTargetMemberInput = null;
@@ -218,6 +220,7 @@
 
     const bambiPresence = new Map();
     const pendingTriggerRequests = new Map();
+    const processedTextTriggerMessages = new WeakSet();
 
     let customCombos = [];
     let pendingComboShares = [];
@@ -396,6 +399,76 @@
                 .filter(Number.isFinite)
                 .filter(Boolean)
         );
+    }
+
+    function getTextTriggerRule(triggerName) {
+        const stored = settings.textTriggers?.[triggerName];
+        return {
+            enabled: Boolean(stored && typeof stored === 'object' && stored.enabled === true),
+            // Text trigger phrases are global and fixed to the trigger name.
+            phrase: String(triggerName || '').slice(0, 120)
+        };
+    }
+
+    function setTextTriggerRule(triggerName, updates) {
+        if (!settings.textTriggers || typeof settings.textTriggers !== 'object') {
+            settings.textTriggers = {};
+        }
+
+        const current = getTextTriggerRule(triggerName);
+        settings.textTriggers[triggerName] = {
+            enabled: typeof updates.enabled === 'boolean'
+                ? updates.enabled
+                : current.enabled,
+            phrase: String(triggerName || '').slice(0, 120)
+        };
+        saveSettings();
+    }
+
+    function activateAllTextTriggers() {
+        if (!settings.textTriggers || typeof settings.textTriggers !== 'object') {
+            settings.textTriggers = {};
+        }
+
+        // Activate every trigger that currently exists. Combos created later
+        // have no stored rule yet, so they remain disabled until enabled manually.
+        for (const trigger of TRIGGERS) {
+            settings.textTriggers[trigger.name] = {
+                enabled: true,
+                phrase: String(trigger.name).slice(0, 120)
+            };
+        }
+
+        saveSettings();
+        refreshTextTriggerControls();
+        setStatus('All current text triggers activated. New combos start disabled.');
+    }
+
+    function normalizeTextTriggerText(value) {
+        return String(value || '')
+            .normalize('NFKC')
+            .replace(/\s+/g, ' ')
+            .trim();
+    }
+
+    function textTriggerPhraseMatches(message, phrase) {
+        const normalizedMessage = normalizeTextTriggerText(message);
+        const normalizedPhrase = normalizeTextTriggerText(phrase);
+        if (!normalizedMessage || !normalizedPhrase) return false;
+
+        const escapedPhrase = normalizedPhrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        try {
+            // Match the configured phrase as a phrase, not as part of a larger word.
+            const matcher = new RegExp(
+                `(^|[^\\p{L}\\p{N}_])${escapedPhrase}(?=$|[^\\p{L}\\p{N}_])`,
+                'iu'
+            );
+            return matcher.test(normalizedMessage);
+        } catch {
+            return normalizedMessage.toLocaleLowerCase().includes(
+                normalizedPhrase.toLocaleLowerCase()
+            );
+        }
     }
 
     function getBCXModAPI() {
@@ -667,15 +740,15 @@
             if (!Object.prototype.hasOwnProperty.call(saved, key)) continue;
 
             if (
-                key === 'enabledTriggers' &&
+                (key === 'enabledTriggers' || key === 'textTriggers') &&
                 defaultValue &&
                 typeof defaultValue === 'object' &&
                 !Array.isArray(defaultValue)
             ) {
-                settings.enabledTriggers = Object.assign(
+                settings[key] = Object.assign(
                     {},
                     defaultValue,
-                    saved.enabledTriggers || {}
+                    saved[key] || {}
                 );
             } else {
                 settings[key] = saved[key];
@@ -811,6 +884,8 @@
                 });
             }
         }
+
+        refreshTextTriggerControls();
     }
 
     function loadCustomCombos() {
@@ -876,6 +951,9 @@
 
     function loadStorage() {
         migrateLegacySettings();
+        if (!settings.textTriggers || typeof settings.textTriggers !== 'object' || Array.isArray(settings.textTriggers)) {
+            settings.textTriggers = {};
+        }
         loadCustomCombos();
         loadPendingComboShares();
 
@@ -3240,6 +3318,58 @@
         return true;
     }
 
+    function handleTextTriggerMessage(data) {
+        if (!data || typeof data !== 'object' || data.Type !== 'Chat') {
+            return false;
+        }
+
+        if (processedTextTriggerMessages.has(data)) return false;
+        processedTextTriggerMessages.add(data);
+
+        const sender = normalizeMemberNumber(data.Sender);
+        const myNumber = normalizeMemberNumber(
+            typeof Player !== 'undefined' ? Player.MemberNumber : 0
+        );
+        if (!sender || !myNumber || sender === myNumber) return false;
+
+        // Text triggers are incoming triggers, so respect the same receiver-side
+        // switch and authority checks used for regular trigger packets.
+        if (!settings.acceptIncoming || !canTrigger(sender)) return false;
+
+        const message = String(data.Content || '')
+            .replace(/<[^>]*>/g, ' ')
+            .replace(/&nbsp;/gi, ' ')
+            .trim();
+        if (!message) return false;
+
+        const matches = [];
+        for (let index = 0; index < TRIGGERS.length; index += 1) {
+            const trigger = TRIGGERS[index];
+            if (!trigger || settings.enabledTriggers?.[trigger.name] === false) continue;
+
+            const rule = getTextTriggerRule(trigger.name);
+            if (!rule.enabled || !rule.phrase.trim()) continue;
+            if (!textTriggerPhraseMatches(message, rule.phrase)) continue;
+
+            matches.push({ index, phraseLength: normalizeTextTriggerText(rule.phrase).length });
+        }
+
+        if (!matches.length) return false;
+
+        // A single chat line activates only one trigger. Prefer the longest
+        // matching phrase so a specific phrase wins over a shorter overlap.
+        matches.sort((a, b) => b.phraseLength - a.phraseLength || a.index - b.index);
+        const selected = matches[0];
+        const trigger = TRIGGERS[selected.index];
+
+        setStatus(`Text trigger: ${trigger.name}`);
+        playTrigger(selected.index, {
+            senderMemberNumber: sender,
+            fromTextTrigger: true
+        });
+        return true;
+    }
+
     function installChatForgetHook() {
         // ChatRoomMessage is already hooked below. This helper only ensures
         // historical chat is re-muffled if Bondage Club redraws its log.
@@ -3300,6 +3430,7 @@
 
                     try {
                         handleBambiMessage(data);
+                        handleTextTriggerMessage(data);
 
                         installChatForgetHook();
                     } catch (error) {
@@ -4379,6 +4510,84 @@
     }
 
 
+    // TEXT TRIGGER SETTINGS
+
+    function refreshTextTriggerControls() {
+        if (!textTriggerControlsContainer) return;
+        textTriggerControlsContainer.innerHTML = '';
+
+        if (!TRIGGERS.length) {
+            const empty = document.createElement('div');
+            empty.textContent = 'No triggers are available yet.';
+            empty.style.color = '#b77d9e';
+            empty.style.fontSize = '10px';
+            textTriggerControlsContainer.appendChild(empty);
+            return;
+        }
+
+        const activateAllButton = makeButton(
+            '✓ Activate all text triggers',
+            activateAllTextTriggers,
+            true
+        );
+        activateAllButton.style.marginBottom = '9px';
+        textTriggerControlsContainer.appendChild(activateAllButton);
+
+        const fixedPhraseNote = document.createElement('div');
+        fixedPhraseNote.textContent =
+            'Each trigger activates when its exact name is written in room chat. Trigger phrases cannot be customized. New combos are added disabled.';
+        Object.assign(fixedPhraseNote.style, {
+            color: '#b77d9e',
+            fontSize: '10px',
+            lineHeight: '1.4',
+            marginBottom: '9px'
+        });
+        textTriggerControlsContainer.appendChild(fixedPhraseNote);
+
+        for (const trigger of TRIGGERS) {
+            const rule = getTextTriggerRule(trigger.name);
+            const card = document.createElement('div');
+            Object.assign(card.style, {
+                border: '1px solid #75405d',
+                borderRadius: '6px',
+                padding: '7px',
+                marginBottom: '7px',
+                background: 'rgba(255, 143, 199, 0.035)'
+            });
+
+            const title = document.createElement('div');
+            title.textContent = trigger.name;
+            Object.assign(title.style, {
+                color: '#ffb8d9',
+                fontSize: '11px',
+                fontWeight: 'bold',
+                marginBottom: '4px'
+            });
+            card.appendChild(title);
+
+            card.appendChild(
+                makeCheckbox(
+                    'Allow text trigger',
+                    rule.enabled,
+                    checked => {
+                        setTextTriggerRule(trigger.name, { enabled: checked });
+                        refreshTextTriggerControls();
+                    }
+                )
+            );
+
+            const phraseLabel = document.createElement('div');
+            phraseLabel.textContent = `Chat phrase: ${trigger.name}`;
+            Object.assign(phraseLabel.style, {
+                color: '#d994ba',
+                fontSize: '10px',
+                margin: '3px 0 1px'
+            });
+            card.appendChild(phraseLabel);
+            textTriggerControlsContainer.appendChild(card);
+        }
+    }
+
     // LIMITS TAB
 
     function buildLimitsTab(content) {
@@ -4485,6 +4694,29 @@
                 )
             );
         });
+
+        const textHeading = document.createElement('div');
+        textHeading.textContent = 'Chat text triggers';
+        Object.assign(textHeading.style, {
+            fontWeight: 'bold',
+            margin: '14px 0 5px'
+        });
+        content.appendChild(textHeading);
+
+        const textNote = document.createElement('div');
+        textNote.textContent =
+            'Enable text activation for each trigger, or activate all current triggers at once. The phrase is always the trigger name. Matches are case-insensitive and require the sender to pass your current authority settings. Only normal room chat is checked; your own messages are ignored.';
+        Object.assign(textNote.style, {
+            fontSize: '10px',
+            color: '#b77d9e',
+            lineHeight: '1.4',
+            marginBottom: '8px'
+        });
+        content.appendChild(textNote);
+
+        textTriggerControlsContainer = document.createElement('div');
+        content.appendChild(textTriggerControlsContainer);
+        refreshTextTriggerControls();
 
         const customLimitsHeading = document.createElement('div');
         customLimitsHeading.textContent = 'Custom combos';
@@ -5074,8 +5306,43 @@
                 }
 
                 const existingIndex = customCombos.findIndex(combo => combo.id === normalized.id);
-                if (existingIndex >= 0) customCombos[existingIndex] = normalized;
-                else customCombos.push(normalized);
+                const previousCombo = existingIndex >= 0
+                    ? customCombos[existingIndex]
+                    : null;
+
+                if (existingIndex >= 0) {
+                    customCombos[existingIndex] = normalized;
+                } else {
+                    customCombos.push(normalized);
+                }
+
+                // A newly created combo is always added to the text-trigger
+                // list disabled. It must be enabled manually by the player.
+                if (!settings.textTriggers || typeof settings.textTriggers !== 'object') {
+                    settings.textTriggers = {};
+                }
+
+                const newTriggerNames = [];
+                if (!previousCombo || previousCombo.name !== normalized.name) {
+                    newTriggerNames.push(normalized.name);
+                }
+                if (
+                    normalized.loop &&
+                    (!previousCombo || !previousCombo.loop || previousCombo.name !== normalized.name)
+                ) {
+                    newTriggerNames.push(`${normalized.name} stop`);
+                }
+
+                for (const triggerName of newTriggerNames) {
+                    settings.textTriggers[triggerName] = {
+                        enabled: false,
+                        phrase: triggerName
+                    };
+                }
+
+                if (newTriggerNames.length) {
+                    saveSettings();
+                }
 
                 saveCustomCombos();
                 refreshSavedList();
