@@ -16,7 +16,6 @@
 
 (function () {
     'use strict';
-    
     if (window.__BAMBI_OBEYS_LOADER_RAN__) return;
     window.__BAMBI_OBEYS_LOADER_RAN__ = true;
 
